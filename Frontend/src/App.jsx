@@ -1,7 +1,9 @@
 import { useState, useEffect } from 'react';
 import "./App.css"
 
-const API_BASE = 'http://localhost:3000/api/jobs';
+// const API_BASE = 'http://localhost:3000/api/jobs';
+
+const API_BASE =`https://ai-agent-h5ir.onrender.com/api/jobs`;
 
 export default function App() {
   const [sourceInput, setSourceInput] = useState('');
