@@ -48,8 +48,16 @@ async function ingestNode(state) {
   await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'ingesting' });
   await fs.mkdir(state.workDir, { recursive: true });
 
-  const resolvedVideoPath = await resolveVideoSource(state.sourceInput, state.workDir);
-  return { resolvedVideoPath };
+  try {
+    const resolvedVideoPath = await resolveVideoSource(state.sourceInput, state.workDir);
+    return { resolvedVideoPath };
+  } catch (err) {
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'failed', error: err.message }
+    );
+    throw err;
+  }
 }
 
 // Node 2: Audio transcription via Gemini + SRT generation
