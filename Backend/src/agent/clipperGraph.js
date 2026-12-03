@@ -10,7 +10,7 @@ import { transcribeVideo } from '../services/transcribe.service.js';
 import { detectViralMoments } from '../services/gemini.service.js';
 import { createClipSrt, srtTimeToSeconds } from '../utils/srtParser.js';
 import { renderVerticalClip } from '../services/ffmpeg.service.js';
-import { uploadClipToR2 } from '../services/r2Storage.service.js';
+import { uploadClipToR2, deleteClipFromR2 } from '../services/r2Storage.service.js';
 import { publishApprovedClip } from '../services/publisher.service.js';
 
 const ClipperState = Annotation.Root({
@@ -22,6 +22,26 @@ const ClipperState = Annotation.Root({
   clips: Annotation({ reducer: (_, y) => y, default: () => [] }),
   reviewDecisions: Annotation({ reducer: (_, y) => y, default: () => [] }),
 });
+
+async function safeDeleteR2Clip(clip) {
+  if (!clip?.r2Key) return clip;
+  try {
+    await deleteClipFromR2(clip.r2Key);
+    return { ...clip, r2Key: null, previewUrl: null };
+  } catch (err) {
+    console.warn(`R2 delete warning for ${clip.r2Key}:`, err.message);
+    return clip;
+  }
+}
+
+async function cleanupTempDir(workDir) {
+  if (!workDir) return;
+  try {
+    await fs.rm(workDir, { recursive: true, force: true });
+  } catch (err) {
+    console.warn(`Temp directory cleanup warning for ${workDir}:`, err.message);
+  }
+}
 
 // Node 1: Download YouTube video or verify local file
 async function ingestNode(state) {
@@ -99,7 +119,7 @@ async function renderAndUploadNode(state) {
   return { clips: processedClips };
 }
 
-// Node 5: Human-in-the-Loop Pause Gate
+// Node 5: Human-in-the-Loop Pause Gate + immediate R2 cleanup for rejected clips
 async function humanApprovalNode(state) {
   const rawDecisions = interrupt({
     threadId: state.threadId,
@@ -110,20 +130,30 @@ async function humanApprovalNode(state) {
   const decisions = Array.isArray(rawDecisions) ? rawDecisions : [];
   const decisionMap = new Map(decisions.map((d) => [d.clipId, d]));
 
-  const updatedClips = state.clips.map((clip) => {
+  const updatedClips = [];
+
+  for (const clip of state.clips) {
     const humanEdit = decisionMap.get(clip.clipId);
-    if (!humanEdit) return clip;
+    if (!humanEdit) {
+      updatedClips.push(clip);
+      continue;
+    }
 
     const normalizedStatus = humanEdit.status === 'rejected' ? 'rejected' : 'approved';
-
-    return {
+    let mergedClip = {
       ...clip,
       title: humanEdit.title ?? clip.title,
       description: humanEdit.description ?? clip.description,
       hashtags: Array.isArray(humanEdit.hashtags) ? humanEdit.hashtags : clip.hashtags,
       status: normalizedStatus,
     };
-  });
+
+    if (normalizedStatus === 'rejected') {
+      mergedClip = await safeDeleteR2Clip(mergedClip);
+    }
+
+    updatedClips.push(mergedClip);
+  }
 
   await ClipJob.findOneAndUpdate(
     { threadId: state.threadId },
@@ -133,7 +163,7 @@ async function humanApprovalNode(state) {
   return { clips: updatedClips, reviewDecisions: decisions };
 }
 
-// Node 6: Publish approved clips to YouTube Shorts
+// Node 6: Publish approved clips, delete published R2 objects, and clean local temp dir
 async function publishNode(state) {
   const finalClips = [];
 
@@ -145,11 +175,13 @@ async function publishNode(state) {
 
     try {
       const publishedUrls = await publishApprovedClip(clip);
-      finalClips.push({
+      let publishedClip = {
         ...clip,
         status: 'published',
         publishedUrls,
-      });
+      };
+      publishedClip = await safeDeleteR2Clip(publishedClip);
+      finalClips.push(publishedClip);
     } catch (err) {
       finalClips.push({
         ...clip,
@@ -163,6 +195,8 @@ async function publishNode(state) {
     { threadId: state.threadId },
     { status: 'completed', clips: finalClips }
   );
+
+  await cleanupTempDir(state.workDir);
 
   return { clips: finalClips };
 }

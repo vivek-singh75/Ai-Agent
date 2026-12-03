@@ -6,7 +6,24 @@ import { buildClipperGraph } from './src/agent/clipperGraph.js';
 import { createJobRouter } from './src/routes/job.routes.js';
 
 const app = express();
-app.use(cors());
+
+const allowedOrigins = [
+    "http://localhost:5173",
+    "https://vivek-singh75.github.io",
+];
+
+app.use(cors({
+    origin: function (origin, callback) {
+        if (!origin || allowedOrigins.includes(origin)) {
+            callback(null, true);
+        } else {
+            callback(new Error("Not allowed by CORS"));
+        }
+    },
+    credentials: true
+}));
+ 
+
 app.use(express.json());
 
 const mongoClient = await connectDB();
