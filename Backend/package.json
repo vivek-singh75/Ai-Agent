@@ -1,16 +1,23 @@
 {
   "name": "backend",
   "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "description": "HITL AI Video Clipper & Social Media Publisher Backend",
+  "main": "server.js",
+  "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "dev": "nodemon server.js",
+    "start": "node server.js"
   },
-  "keywords": [],
-  "type": "commonjs",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.900.0",
+    "@google/genai": "^3.7.0",
+    "@langchain/core": "^1.5.1",
+    "@langchain/langgraph": "^1.7.7",
+    "@langchain/langgraph-checkpoint-mongodb": "^1.5.2",
     "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "googleapis": "^144.0.0",
     "mongoose": "^9.13.2"
   }
 }
