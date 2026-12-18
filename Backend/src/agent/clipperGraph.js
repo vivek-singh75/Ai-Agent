@@ -23,121 +23,208 @@ const ClipperState = Annotation.Root({
   reviewDecisions: Annotation({ reducer: (_, y) => y, default: () => [] }),
 });
 
-async function safeDeleteR2Clip(clip) {
+function isGraphInterrupt(err) {
+  return Boolean(err?.interrupts) || err?.name === 'GraphInterrupt';
+}
+
+async function logStep(threadId, step, message, level = 'info') {
+  const prefix =
+    level === 'error' ? '❌' : level === 'warn' ? '⚠️' : level === 'success' ? '✅' : '🔹';
+  console.log(`${prefix} [${threadId}] [${step}] ${message}`);
+
+  try {
+    await ClipJob.findOneAndUpdate(
+      { threadId },
+      {
+        $push: {
+          logs: {
+            $each: [{ timestamp: new Date(), step, level, message }],
+            $slice: -100,
+          },
+        },
+      }
+    );
+  } catch (err) {
+    console.warn(`[${threadId}] Failed to persist log entry:`, err.message);
+  }
+}
+
+async function safeDeleteR2Clip(clip, threadId) {
   if (!clip?.r2Key) return clip;
   try {
     await deleteClipFromR2(clip.r2Key);
+    await logStep(threadId, 'r2_cleanup', `Deleted R2 object: ${clip.r2Key}`, 'info');
     return { ...clip, r2Key: null, previewUrl: null };
   } catch (err) {
-    console.warn(`R2 delete warning for ${clip.r2Key}:`, err.message);
+    await logStep(
+      threadId,
+      'r2_cleanup',
+      `Failed to delete R2 object ${clip.r2Key}: ${err.message}`,
+      'warn'
+    );
     return clip;
   }
 }
 
-async function cleanupTempDir(workDir) {
+async function cleanupTempDir(workDir, threadId) {
   if (!workDir) return;
   try {
     await fs.rm(workDir, { recursive: true, force: true });
+    await logStep(threadId, 'cleanup', `Cleaned temp directory: ${workDir}`, 'info');
   } catch (err) {
-    console.warn(`Temp directory cleanup warning for ${workDir}:`, err.message);
+    await logStep(
+      threadId,
+      'cleanup',
+      `Temp directory cleanup warning (${workDir}): ${err.message}`,
+      'warn'
+    );
   }
 }
 
-// Node 1: Download YouTube video or verify local file
 async function ingestNode(state) {
-  await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'ingesting' });
+  await ClipJob.findOneAndUpdate(
+    { threadId: state.threadId },
+    { status: 'ingesting', errorMessage: null }
+  );
+  await logStep(state.threadId, 'ingesting', `Starting media ingest for: ${state.sourceInput}`);
   await fs.mkdir(state.workDir, { recursive: true });
 
   try {
     const resolvedVideoPath = await resolveVideoSource(state.sourceInput, state.workDir);
+    await logStep(state.threadId, 'ingesting', `Source video ready: ${resolvedVideoPath}`, 'success');
     return { resolvedVideoPath };
   } catch (err) {
     await ClipJob.findOneAndUpdate(
       { threadId: state.threadId },
-      { status: 'failed', error: err.message }
+      { status: 'failed', errorMessage: err.message }
     );
+    await logStep(state.threadId, 'ingesting', `Ingest failed: ${err.message}`, 'error');
     throw err;
   }
 }
 
-// Node 2: Audio transcription via Gemini + SRT generation
 async function transcribeNode(state) {
-  await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'transcribing' });
-  const { srtContent } = await transcribeVideo(state.resolvedVideoPath, state.workDir);
-  return { srtContent };
-}
-
-// Node 3: Gemini structured viral timestamp detection + validation
-async function analyzeNode(state) {
-  await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'analyzing' });
-  const rawClips = await detectViralMoments(state.srtContent);
-
-  const validClips = (Array.isArray(rawClips) ? rawClips : []).filter((clip) => {
-    const startSec = srtTimeToSeconds(clip.startTime);
-    const endSec = srtTimeToSeconds(clip.endTime);
-    return endSec > startSec && endSec - startSec >= 10;
-  });
-
-  const clips = validClips.map((clip, idx) => ({
-    ...clip,
-    clipId: `clip_${idx + 1}_${crypto.randomBytes(3).toString('hex')}`,
-    status: 'pending_review',
-  }));
-
-  return { clips };
-}
-
-// Node 4: FFmpeg 9:16 rendering + Cloudflare R2 upload
-async function renderAndUploadNode(state) {
-  const processedClips = [];
-
-  for (const clip of state.clips) {
-    await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'rendering' });
-
-    const clipSrtPath = path.join(state.workDir, `${clip.clipId}.srt`);
-    const outputVideoPath = path.join(state.workDir, `${clip.clipId}.mp4`);
-    const r2Key = `jobs/${state.threadId}/${clip.clipId}.mp4`;
-
-    await createClipSrt(state.srtContent, clip.startTime, clip.endTime, clipSrtPath);
-
-    await renderVerticalClip({
-      sourceVideoPath: state.resolvedVideoPath,
-      clipSrtPath,
-      startTimeSrt: clip.startTime,
-      endTimeSrt: clip.endTime,
-      outputVideoPath,
-    });
-
-    await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'uploading' });
-    const previewUrl = await uploadClipToR2(outputVideoPath, r2Key);
-
-    processedClips.push({
-      ...clip,
-      localPath: outputVideoPath,
-      r2Key,
-      previewUrl,
-    });
+  try {
+    await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'transcribing' });
+    await logStep(state.threadId, 'transcribing', 'Extracting audio & generating SRT via Gemini...');
+    const { srtContent } = await transcribeVideo(state.resolvedVideoPath, state.workDir);
+    if (!srtContent || !srtContent.trim()) {
+      throw new Error('Transcription returned empty SRT content');
+    }
+    await logStep(state.threadId, 'transcribing', 'Transcription complete', 'success');
+    return { srtContent };
+  } catch (err) {
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'failed', errorMessage: err.message }
+    );
+    await logStep(state.threadId, 'transcribing', `Transcription failed: ${err.message}`, 'error');
+    throw err;
   }
+}
 
+async function analyzeNode(state) {
+  try {
+    await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'analyzing' });
+    await logStep(state.threadId, 'analyzing', 'Detecting viral moments from SRT...');
+    const rawClips = await detectViralMoments(state.srtContent);
+
+    const validClips = (Array.isArray(rawClips) ? rawClips : []).filter((clip) => {
+      const startSec = srtTimeToSeconds(clip.startTime);
+      const endSec = srtTimeToSeconds(clip.endTime);
+      return (
+        Number.isFinite(startSec) &&
+        Number.isFinite(endSec) &&
+        endSec > startSec &&
+        endSec - startSec >= 10
+      );
+    });
+
+    if (validClips.length === 0) {
+      throw new Error('No valid viral clips (>= 10s) found in transcript');
+    }
+
+    const clips = validClips.map((clip, idx) => ({
+      ...clip,
+      clipId: `clip_${idx + 1}_${crypto.randomBytes(3).toString('hex')}`,
+      status: 'pending_review',
+    }));
+
+    await logStep(state.threadId, 'analyzing', `Selected ${clips.length} clip(s)`, 'success');
+    return { clips };
+  } catch (err) {
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'failed', errorMessage: err.message }
+    );
+    await logStep(state.threadId, 'analyzing', `Analysis failed: ${err.message}`, 'error');
+    throw err;
+  }
+}
+
+async function renderAndUploadNode(state) {
+  try {
+    const processedClips = [];
+    for (const clip of state.clips) {
+      await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'rendering' });
+      await logStep(state.threadId, 'rendering', `Rendering ${clip.clipId}...`);
+
+      const clipSrtPath = path.join(state.workDir, `${clip.clipId}.srt`);
+      const outputVideoPath = path.join(state.workDir, `${clip.clipId}.mp4`);
+      const r2Key = `jobs/${state.threadId}/${clip.clipId}.mp4`;
+
+      await createClipSrt(state.srtContent, clip.startTime, clip.endTime, clipSrtPath);
+      await renderVerticalClip({
+        sourceVideoPath: state.resolvedVideoPath,
+        clipSrtPath,
+        startTimeSrt: clip.startTime,
+        endTimeSrt: clip.endTime,
+        outputVideoPath,
+      });
+
+      await ClipJob.findOneAndUpdate({ threadId: state.threadId }, { status: 'uploading' });
+      await logStep(state.threadId, 'uploading', `Uploading ${clip.clipId} to R2...`);
+      const previewUrl = await uploadClipToR2(outputVideoPath, r2Key);
+
+      processedClips.push({
+        ...clip,
+        localPath: outputVideoPath,
+        r2Key,
+        previewUrl,
+      });
+    }
+
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'awaiting_approval', clips: processedClips }
+    );
+    await logStep(state.threadId, 'awaiting_approval', 'Clips ready for review', 'success');
+    return { clips: processedClips };
+  } catch (err) {
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'failed', errorMessage: err.message }
+    );
+    await logStep(state.threadId, 'rendering', `Render/upload failed: ${err.message}`, 'error');
+    throw err;
+  }
+}
+
+async function humanApprovalNode(state) {
   await ClipJob.findOneAndUpdate(
     { threadId: state.threadId },
-    { status: 'awaiting_approval', clips: processedClips }
+    { status: 'awaiting_approval', clips: state.clips }
   );
 
-  return { clips: processedClips };
-}
-
-// Node 5: Human-in-the-Loop Pause Gate + immediate R2 cleanup for rejected clips
-async function humanApprovalNode(state) {
   const rawDecisions = interrupt({
     threadId: state.threadId,
     message: 'Review generated vertical clips, edit metadata, and approve or reject.',
     clips: state.clips,
   });
 
+  await logStep(state.threadId, 'awaiting_approval', 'Resumed from approval gate');
   const decisions = Array.isArray(rawDecisions) ? rawDecisions : [];
   const decisionMap = new Map(decisions.map((d) => [d.clipId, d]));
-
   const updatedClips = [];
 
   for (const clip of state.clips) {
@@ -157,9 +244,8 @@ async function humanApprovalNode(state) {
     };
 
     if (normalizedStatus === 'rejected') {
-      mergedClip = await safeDeleteR2Clip(mergedClip);
+      mergedClip = await safeDeleteR2Clip(mergedClip, state.threadId);
     }
-
     updatedClips.push(mergedClip);
   }
 
@@ -167,46 +253,68 @@ async function humanApprovalNode(state) {
     { threadId: state.threadId },
     { status: 'publishing', clips: updatedClips }
   );
-
+  await logStep(state.threadId, 'publishing', 'Publishing approved clips...');
   return { clips: updatedClips, reviewDecisions: decisions };
 }
 
-// Node 6: Publish approved clips, delete published R2 objects, and clean local temp dir
 async function publishNode(state) {
-  const finalClips = [];
+  try {
+    const finalClips = [];
+    let publishedCount = 0;
+    let failedCount = 0;
 
-  for (const clip of state.clips) {
-    if (clip.status !== 'approved') {
-      finalClips.push(clip);
-      continue;
+    for (const clip of state.clips) {
+      if (clip.status !== 'approved') {
+        finalClips.push(clip);
+        continue;
+      }
+
+      try {
+        await logStep(state.threadId, 'publishing', `Publishing ${clip.clipId}...`);
+        const publishedUrls = await publishApprovedClip(clip);
+        let publishedClip = {
+          ...clip,
+          status: 'published',
+          publishedUrls,
+          error: null,
+        };
+        publishedClip = await safeDeleteR2Clip(publishedClip, state.threadId);
+        finalClips.push(publishedClip);
+        publishedCount++;
+      } catch (err) {
+        failedCount++;
+        finalClips.push({
+          ...clip,
+          status: 'failed',
+          error: err.message,
+        });
+        await logStep(state.threadId, 'publishing', `Publish failed (${clip.clipId}): ${err.message}`, 'error');
+      }
     }
 
-    try {
-      const publishedUrls = await publishApprovedClip(clip);
-      let publishedClip = {
-        ...clip,
-        status: 'published',
-        publishedUrls,
-      };
-      publishedClip = await safeDeleteR2Clip(publishedClip);
-      finalClips.push(publishedClip);
-    } catch (err) {
-      finalClips.push({
-        ...clip,
-        status: 'failed',
-        error: err.message,
-      });
-    }
+    const finalStatus = publishedCount === 0 && failedCount > 0 ? 'failed' : 'completed';
+    const finalErrorMessage =
+      finalStatus === 'failed'
+        ? finalClips.find((c) => c.status === 'failed')?.error || 'Publishing failed'
+        : null;
+
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: finalStatus, clips: finalClips, errorMessage: finalErrorMessage }
+    );
+
+    await cleanupTempDir(state.workDir, state.threadId);
+    await logStep(state.threadId, finalStatus, `Finished with status: ${finalStatus}`, 'success');
+    return { clips: finalClips };
+  } catch (err) {
+    if (isGraphInterrupt(err)) throw err;
+    await ClipJob.findOneAndUpdate(
+      { threadId: state.threadId },
+      { status: 'failed', errorMessage: err.message }
+    );
+    await logStep(state.threadId, 'publishing', `Publish node error: ${err.message}`, 'error');
+    throw err;
   }
-
-  await ClipJob.findOneAndUpdate(
-    { threadId: state.threadId },
-    { status: 'completed', clips: finalClips }
-  );
-
-  await cleanupTempDir(state.workDir);
-
-  return { clips: finalClips };
 }
 
 export function buildClipperGraph(mongoClient) {

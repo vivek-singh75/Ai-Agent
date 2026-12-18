@@ -1,127 +1,138 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { google } from 'googleapis';
 
-// const GRAPH_API_BASE = 'https://graph.facebook.com/v21.0';
-
 function getYouTubeClient() {
+  const clientId = process.env.YOUTUBE_CLIENT_ID?.trim();
+  const clientSecret = process.env.YOUTUBE_CLIENT_SECRET?.trim();
+  const redirectUri = process.env.YOUTUBE_REDIRECT_URI?.trim();
+  const refreshToken = process.env.YOUTUBE_REFRESH_TOKEN?.trim();
+
+  if (!clientId || !clientSecret || !refreshToken) {
+    throw new Error('Missing YouTube OAuth env vars (CLIENT_ID, CLIENT_SECRET, or REFRESH_TOKEN)');
+  }
+
   const oauth2Client = new google.auth.OAuth2(
-    process.env.YOUTUBE_CLIENT_ID,
-    process.env.YOUTUBE_CLIENT_SECRET,
-    process.env.YOUTUBE_REDIRECT_URI
+    clientId,
+    clientSecret,
+    redirectUri
   );
 
   oauth2Client.setCredentials({
-    refresh_token: process.env.YOUTUBE_REFRESH_TOKEN,
+    refresh_token: refreshToken,
   });
 
-  return google.youtube({ version: 'v3', auth: oauth2Client });
+  return {
+    oauth2Client,
+    youtube: google.youtube({ version: 'v3', auth: oauth2Client }),
+  };
+}
+
+function buildSanitizedTags(hashtags) {
+  const seen = new Set();
+  const tags = [];
+  let totalChars = 0;
+
+  for (const raw of hashtags) {
+    const cleaned = String(raw || '')
+      .replace(/^#+/, '')
+      .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+      .trim()
+      .slice(0, 30);
+
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+
+    if (totalChars + cleaned.length + 1 > 450) break;
+    seen.add(key);
+    tags.push(cleaned);
+    totalChars += cleaned.length + 1;
+  }
+
+  return tags;
 }
 
 export async function publishToYouTubeShorts(clip) {
-  const youtube = getYouTubeClient();
-  const formattedTags = clip.hashtags.map((tag) => tag.replace(/^#/, ''));
-  const fullDescription = `${clip.description}\n\n${clip.hashtags.join(' ')}`;
+  const clipLabel = clip?.clipId || 'unknown_clip';
 
-  const titleWithShortTag = clip.title.includes('#Shorts')
-    ? clip.title
-    : `${clip.title} #Shorts`.slice(0, 100);
+  if (process.env.SKIP_YOUTUBE_UPLOAD === 'true') {
+    const mockUrl = `https://youtube.com/shorts/mock_${clipLabel}`;
+    console.log(`⚠️ [YouTube] SKIP_YOUTUBE_UPLOAD=true -> returning mock URL for ${clipLabel}: ${mockUrl}`);
+    return mockUrl;
+  }
 
-  const response = await youtube.videos.insert({
-    part: ['snippet', 'status'],
-    requestBody: {
-      snippet: {
-        title: titleWithShortTag,
-        description: fullDescription,
-        tags: formattedTags,
-        categoryId: '22', // People & Blogs
-      },
-      status: {
-        privacyStatus: 'public',
-        selfDeclaredMadeForKids: false,
-      },
-    },
-    media: {
-      body: fs.createReadStream(clip.localPath),
-    },
-  });
+  try {
+    console.log(`🔐 [YouTube] Initializing OAuth client for ${clipLabel}...`);
+    const { oauth2Client, youtube } = getYouTubeClient();
 
-  return `https://youtube.com/shorts/${response.data.id}`;
-}
+    // Verify token refresh before starting stream upload
+    await oauth2Client.getAccessToken();
 
-/* ================= INSTAGRAM REELS (DISABLED FOR NOW) =================
-async function waitForInstagramContainer(creationId, accessToken, maxAttempts = 15) {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    await new Promise((r) => setTimeout(r, 4000));
+    const hashtags = Array.isArray(clip.hashtags) ? clip.hashtags : [];
+    const formattedTags = buildSanitizedTags(hashtags);
+    const fullDescription = `${clip.description || ''}\n\n${hashtags.join(' ')}`.trim().slice(0, 5000);
 
-    const statusUrl = `${GRAPH_API_BASE}/${creationId}?fields=status_code,status&access_token=${accessToken}`;
-    const res = await fetch(statusUrl);
-    const data = await res.json();
+    const rawTitle = String(clip.title || 'Clip').trim();
+    const titleWithShortTag = /#shorts/i.test(rawTitle)
+      ? rawTitle.slice(0, 100)
+      : `${rawTitle.slice(0, 91)} #Shorts`;
 
-    if (data.status_code === 'FINISHED') return;
-    if (data.status_code === 'ERROR') {
-      throw new Error(`Instagram media processing failed: ${JSON.stringify(data)}`);
+    if (!clip.localPath || !fs.existsSync(clip.localPath)) {
+      throw new Error(`Local video file not found for upload: ${clip.localPath || 'missing'}`);
     }
+
+    const fileStats = fs.statSync(clip.localPath);
+    console.log(
+      `📤 [YouTube] Uploading ${path.basename(clip.localPath)} (${(fileStats.size / (1024 * 1024)).toFixed(2)} MB) with title "${titleWithShortTag}"...`
+    );
+
+    const response = await youtube.videos.insert({
+      part: ['snippet', 'status'],
+      requestBody: {
+        snippet: {
+          title: titleWithShortTag,
+          description: fullDescription,
+          tags: formattedTags,
+          categoryId: '22',
+        },
+        status: {
+          privacyStatus: 'public',
+          selfDeclaredMadeForKids: false,
+        },
+      },
+      media: {
+        body: fs.createReadStream(clip.localPath),
+      },
+    });
+
+    if (!response?.data?.id) {
+      throw new Error('YouTube API did not return a video ID');
+    }
+
+    const shortsUrl = `https://youtube.com/shorts/${response.data.id}`;
+    console.log(`✅ [YouTube] Uploaded ${clipLabel} -> ${shortsUrl}`);
+    return shortsUrl;
+  } catch (err) {
+    const apiReason = err?.response?.data?.error?.errors?.[0]?.reason || err?.errors?.[0]?.reason;
+    const rawApiMsg =
+      err?.response?.data?.error?.message ||
+      err?.errors?.[0]?.message ||
+      err?.message ||
+      String(err);
+
+    const detailedMessage = apiReason ? `${rawApiMsg} (${apiReason})` : rawApiMsg;
+
+    console.error(`❌ [YouTube] publishToYouTubeShorts failed for ${clipLabel}: ${detailedMessage}`);
+    throw new Error(detailedMessage);
   }
-  throw new Error('Instagram media container timed out before finishing.');
 }
-
-export async function publishToInstagramReels(clip) {
-  const igUserId = process.env.IG_USER_ID;
-  const accessToken = process.env.IG_ACCESS_TOKEN;
-  const caption = `${clip.title}\n\n${clip.description}\n\n${clip.hashtags.join(' ')}`;
-
-  // Step 1: Create Reels media container from public Cloudflare R2 URL
-  const createRes = await fetch(`${GRAPH_API_BASE}/${igUserId}/media`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      media_type: 'REELS',
-      video_url: clip.previewUrl,
-      caption,
-      share_to_feed: true,
-      access_token: accessToken,
-    }),
-  });
-
-  const createData = await createRes.json();
-  if (!createData.id) {
-    throw new Error(`IG container creation failed: ${JSON.stringify(createData)}`);
-  }
-
-  // Step 2: Poll until Meta finishes downloading & encoding the R2 video
-  await waitForInstagramContainer(createData.id, accessToken);
-
-  // Step 3: Publish the container
-  const publishRes = await fetch(`${GRAPH_API_BASE}/${igUserId}/media_publish`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      creation_id: createData.id,
-      access_token: accessToken,
-    }),
-  });
-
-  const publishData = await publishRes.json();
-  if (!publishData.id) {
-    throw new Error(`IG publish failed: ${JSON.stringify(publishData)}`);
-  }
-
-  // Fetch permalink
-  const mediaRes = await fetch(
-    `${GRAPH_API_BASE}/${publishData.id}?fields=permalink&access_token=${accessToken}`
-  );
-  const mediaData = await mediaRes.json();
-
-  return mediaData.permalink || `https://www.instagram.com/reel/${publishData.id}/`;
-}
-====================================================================== */
 
 export async function publishApprovedClip(clip) {
+  console.log(`🚀 [Publisher] Publishing approved clip: ${clip?.clipId || 'unknown'}`);
   const youtubeUrl = await publishToYouTubeShorts(clip);
-  // const instagramUrl = await publishToInstagramReels(clip);
-
+  console.log(`✅ [Publisher] Completed publishing for ${clip?.clipId || 'unknown'}`);
   return {
     youtube: youtubeUrl,
-    // instagram: instagramUrl,
   };
 }
